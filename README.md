@@ -6,6 +6,7 @@ tenants share that cache:
 
 * **Reuse isolation** – may tenant B reuse entries computed for tenant A?
 * **Capacity isolation** – may tenant B's requests evict tenant A's entries?
+* **Shared-prefix accounting** – when a prefix is safe to share, who pays for it?
 
 ## Policies compared
 
@@ -14,7 +15,21 @@ tenants share that cache:
 | `global` | shared by everyone | one pool, least recently used evicted first |
 | `tenant_scoped` | per tenant | one pool, least recently used evicted first |
 | `fixed_quota` | per tenant | hard cap per tenant; unused space stays empty |
-| `borrowing` | per tenant | reserved share per tenant; idle space is lent and reclaimed |
+| `borrowing` | per tenant | reserved share per tenant; idle space goes to whoever used it most recently |
+| `proportional` | per tenant | weighted share per tenant; idle space is divided by weight |
+| `fair_share` | per tenant | proportional, but a tenant's weight shrinks with its recent cache writes (Slurm-style decayed usage) |
+
+## Charging rules for public prefixes
+
+The server operator can register a prefix (for example a common system
+prompt) as public. All tenants may then reuse it; everything after it stays
+private. Three rules decide whose capacity it counts against:
+
+| Rule | Who is charged |
+|---|---|
+| `first_inserter` | the tenant whose request created it; others reuse it for free and lose it when the payer evicts it |
+| `split` | every tenant using it, in equal parts |
+| `shared_pool` | nobody; it lives in capacity set aside for public prefixes |
 
 ## How the cache works
 
@@ -26,30 +41,61 @@ tenants share that cache:
 * Capacity is counted in blocks. When a tenant needs a block, the policy
   decides whether it gets one and whose block is evicted
   (`src/kvcache/policies.py`).
-* Blocks at the end of a prefix are always evicted before the blocks they
-  depend on, so the cache never holds an unreachable block
+* Blocks at the end of a prefix are evicted before the blocks they depend on
   (`src/kvcache/cache.py`).
 
 ## Layout
 
 ```
-src/kvcache/hashing.py    block keys and tenant scoping
-src/kvcache/cache.py      the cache, eviction mechanics, per-tenant statistics
-src/kvcache/policies.py   the four policies
-tests/                    reuse-isolation and capacity-isolation tests
+src/kvcache/hashing.py      block keys, tenant scoping, public prefixes
+src/kvcache/cache.py        the cache, eviction mechanics, charging, statistics
+src/kvcache/policies.py     the six policies
+src/kvcache/workload.py     synthetic tenants: benign, noisy, mixed
+src/kvcache/sim.py          trace-driven simulator and latency cost model
+src/kvcache/experiments.py  named scenarios, multi-seed runs, summary tables
+tests/                      correctness tests
 ```
 
-## Running the tests
+## Running
+
+Tests:
 
 ```bash
 python3 -m pytest -q
 ```
 
+List the scenarios:
+
+```bash
+PYTHONPATH=src python3 -m kvcache.experiments --list
+```
+
+Run one over five seeds:
+
+```bash
+PYTHONPATH=src python3 -m kvcache.experiments noisy_neighbor --seeds 5
+```
+
+| Scenario | Question |
+|---|---|
+| `noisy_neighbor` | How much does a flooding tenant hurt a well-behaved one under each policy? |
+| `three_tenants` | Who gets the space an idle tenant is not using? |
+| `shared_prompt` | Who should pay for a system prompt most tenants use? |
+
+## Scope of the simulator's conclusions
+
+The simulator does not run a model. It converts cache hits and misses into
+latency with a fixed cost per token, and serves requests one at a time. Its
+results describe allocation and eviction behaviour under that cost model, not
+the absolute latency of any real serving engine.
+
 ## Status
 
-- [x] Cache core and four policies
+- [x] Cache core and policies
+- [x] Proportional share and Slurm-style fair share
+- [x] Public-prefix sharing with three charging rules
 - [x] Correctness tests
-- [ ] Workload generator
-- [ ] Trace-driven simulator
+- [x] Workload generator
+- [x] Trace-driven simulator
 - [ ] Real-model server
-- [ ] Experiments and report
+- [ ] Parameter sweeps, plots and report

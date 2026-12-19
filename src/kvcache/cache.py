@@ -170,6 +170,8 @@ class PrefixCache:
         held = self._held.get(account)
         if not held:
             return 0
+        if len(held) == 1 and 1 in held:
+            return held[1]  # nothing split: the common case
         return sum(n / k for k, n in held.items() if n)
 
     def owners(self) -> list[str]:
