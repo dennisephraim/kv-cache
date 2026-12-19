@@ -4,13 +4,7 @@ import pytest
 
 from kvcache import BorrowingPolicy, FixedQuotaPolicy, PrefixCache
 
-from conftest import ALL, BLOCK, TENANTS, make_cache, prompt, random_workload
-
-
-def flood(cache, tenant, requests, blocks=4, start=1000):
-    """Send ``requests`` prompts that have never been seen before."""
-    for i in range(requests):
-        cache.access(tenant, prompt(start + i, blocks))
+from conftest import ALL, BLOCK, TENANTS, flood, make_cache, prompt, random_workload
 
 
 # ------------------------------------------------------------ all policies
@@ -153,9 +147,9 @@ def test_no_tenant_is_pushed_below_its_reservation(rng):
     cache = PrefixCache(30, BorrowingPolicy(reserved), block_size=BLOCK)
     violations = []
 
-    def check(block, evictor, held_before):
-        if evictor != block.owner and held_before <= reserved[block.owner]:
-            violations.append((block.owner, evictor, held_before))
+    def check(hold, payer, usage_before):
+        if payer != hold.holder and usage_before <= reserved[hold.holder]:
+            violations.append((hold.holder, payer, usage_before))
 
     cache.on_evict = check
     for tenant, tokens in random_workload(rng, 5000):

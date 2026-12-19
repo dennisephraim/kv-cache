@@ -3,12 +3,32 @@
 The cache stores *blocks*. A block stands for the key/value vectors of
 ``block_size`` consecutive prompt tokens. Capacity is counted in blocks.
 
-The cache itself knows nothing about tenants' rights. Two questions are
-delegated to a policy object (see ``policies.py``):
+Two questions are delegated to a policy object (see ``policies.py``):
 
 * scope:  which namespace does this tenant's prompt hash into?  (reuse isolation)
 * choose: when this tenant needs one more block, may it have one, and whose
           block is evicted to make room?                        (capacity isolation)
+
+Who pays for a block
+--------------------
+Every block is *held* by one or more accounts, and its one block of space is
+charged to its holders in equal parts. A private block is always held by the
+tenant that created it. For a block that several tenants may reuse (a
+registered public prefix, or any block under the global policy) the
+``sharing`` rule decides who holds it:
+
+``first_inserter``  the tenant whose request created the block pays for all of
+                    it. Others reuse it for free, and lose it when the payer
+                    evicts it.
+``split``           every tenant that uses the block holds a share, so k users
+                    pay 1/k each. The block disappears when the last holder
+                    lets go.
+``shared_pool``     the block is charged to a separate account
+                    (``PUBLIC_ACCOUNT``) with its own slice of the capacity.
+
+Each account has its own recency list of the blocks it holds. Eviction removes
+one account's hold on one block; the block itself is freed when nobody holds
+it any more.
 
 ``tenant`` must come from a trusted source (the server maps an API key to a
 tenant). The cache never reads a tenant label out of the prompt.
@@ -20,16 +40,32 @@ from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
-from .hashing import block_hashes
+from .hashing import chain_keys
+
+PUBLIC_ACCOUNT = "__public__"
+SHARING_RULES = ("first_inserter", "split", "shared_pool")
 
 
-@dataclass(slots=True)
 class Block:
-    key: bytes
-    parent: Optional[bytes]  # key of the previous block in the prefix, None for the first
-    owner: str  # tenant whose request inserted the block
-    tick: int  # logical time of last use; larger is more recent
-    payload: Any = None  # real KV tensors in the model server, None in simulation
+    __slots__ = ("key", "parent", "shared", "holders", "payload")
+
+    def __init__(self, key: bytes, parent: Optional[bytes], shared: bool, payload: Any = None):
+        self.key = key
+        self.parent = parent  # key of the previous block in the prefix, None for the first
+        self.shared = shared  # True if tenants other than the creator may reuse it
+        self.holders: dict[str, "Hold"] = {}  # account -> that account's hold
+        self.payload = payload  # real KV tensors in the model server, None in simulation
+
+
+class Hold:
+    """One account's claim on one block, with that account's last use of it."""
+
+    __slots__ = ("block", "holder", "tick")
+
+    def __init__(self, block: Block, holder: str, tick: int):
+        self.block = block
+        self.holder = holder
+        self.tick = tick  # logical time of last use; larger is more recent
 
 
 @dataclass
@@ -39,9 +75,9 @@ class TenantStats:
     hit_tokens: int = 0  # prompt tokens served from the cache
     inserted_blocks: int = 0
     rejected_blocks: int = 0  # full blocks the policy refused to cache
-    evicted_blocks: int = 0  # blocks this tenant lost
-    evicted_by_others: int = 0  # ...of which were evicted to make room for another tenant
-    peak_blocks: int = 0
+    evicted_blocks: int = 0  # holds this account lost
+    evicted_by_others: int = 0  # ...of which were taken to make room for another account
+    peak_usage: float = 0.0
 
     @property
     def coverage(self) -> float:
@@ -55,9 +91,9 @@ class AccessResult:
     prompt_tokens: int
     hit_blocks: int
     hit_tokens: int
-    inserted_blocks: int
-    rejected_blocks: int
-    evictions: Counter = field(default_factory=Counter)  # victim tenant -> blocks evicted
+    inserted_blocks: int = 0
+    rejected_blocks: int = 0
+    evictions: Counter = field(default_factory=Counter)  # victim account -> holds evicted
 
     @property
     def miss_tokens(self) -> int:
@@ -65,29 +101,59 @@ class AccessResult:
         return self.prompt_tokens - self.hit_tokens
 
 
-# Called on every eviction: (evicted block, tenant that needed the room,
-# number of blocks the victim held just before the eviction).
-EvictionListener = Callable[[Block, str, int], None]
+# Called on every eviction: (hold being removed, account that needed the room,
+# the victim account's usage just before the eviction).
+EvictionListener = Callable[[Hold, str, float], None]
 
 
 class PrefixCache:
-    def __init__(self, capacity_blocks: int, policy, block_size: int = 16):
+    def __init__(
+        self,
+        capacity_blocks: int,
+        policy,
+        block_size: int = 16,
+        sharing: str = "first_inserter",
+    ):
         if capacity_blocks <= 0:
             raise ValueError("capacity_blocks must be positive")
         if block_size <= 0:
             raise ValueError("block_size must be positive")
+        if sharing not in SHARING_RULES:
+            raise ValueError(f"unknown sharing rule {sharing!r}; expected one of {SHARING_RULES}")
         policy.validate(capacity_blocks)
         self.capacity = capacity_blocks
         self.block_size = block_size
         self.policy = policy
+        self.sharing = sharing
+        self.clock = 0.0  # time of the current request; used by time-decayed policies
+
         self._blocks: dict[bytes, Block] = {}
-        # One recency list per owner, least recently used first. Policies that
-        # want a single shared LRU compare the heads of these lists by tick.
-        self._lru: dict[str, OrderedDict[bytes, Block]] = defaultdict(OrderedDict)
+        # One recency list per account, least recently used first.
+        self._lru: dict[str, OrderedDict[bytes, Hold]] = defaultdict(OrderedDict)
+        # account -> {k: number of blocks it holds together with k-1 others}.
+        # Usage is recomputed from these integers, so it never drifts.
+        self._held: dict[str, Counter] = defaultdict(Counter)
+        self._public_keys: set[bytes] = set()
         self._tick = 0
+        # Blocks of the request being served, and the tenant being served.
+        self._pinned: frozenset | set = frozenset()
+        self._serving: Optional[str] = None
+
         self.stats: dict[str, TenantStats] = defaultdict(TenantStats)
-        self.cross_evictions: Counter = Counter()  # (evictor, victim) -> blocks
+        self.cross_evictions: Counter = Counter()  # (requesting tenant, victim account) -> holds
         self.on_evict: Optional[EvictionListener] = None
+
+    # ------------------------------------------------------------------ setup
+
+    def register_public(self, tokens: Sequence[int]) -> int:
+        """Declare a prefix safe to share between all tenants.
+
+        Only the server operator should call this. Returns the number of
+        blocks that became shareable (a trailing partial block is not).
+        """
+        keys, _ = chain_keys(tokens, self.block_size, None)
+        self._public_keys.update(keys)
+        return len(keys)
 
     # ------------------------------------------------------------------ views
 
@@ -99,30 +165,36 @@ class PrefixCache:
     def free(self) -> int:
         return self.capacity - len(self._blocks)
 
-    def usage(self, tenant: str) -> int:
-        """Blocks currently owned by ``tenant``."""
-        lru = self._lru.get(tenant)
-        return len(lru) if lru else 0
+    def usage(self, account: str) -> float:
+        """Blocks of space charged to ``account`` (fractional for split blocks)."""
+        held = self._held.get(account)
+        if not held:
+            return 0
+        return sum(n / k for k, n in held.items() if n)
 
     def owners(self) -> list[str]:
-        return [t for t, lru in self._lru.items() if lru]
+        """Accounts that currently hold at least one block."""
+        return [account for account, lru in self._lru.items() if lru]
 
     def blocks(self) -> list[Block]:
         return list(self._blocks.values())
 
-    def oldest(self, owner: str, protected: frozenset | set = frozenset()) -> Optional[Block]:
-        """``owner``'s least recently used block, or None if it may not be evicted.
+    def oldest(self, account: str) -> Optional[Hold]:
+        """``account``'s least recently used hold, or None if nothing may be evicted.
 
-        ``protected`` holds the keys of the request being served. Those blocks
-        are always the most recent ones in their owner's list (``access``
-        touches them first), so if the head is protected, every block the
-        owner has is protected and there is nothing to evict.
+        Blocks of the request being served must survive it. Those holds are
+        touched before anything is evicted, so they sit at the recent end of
+        their list: if the head is one of them, so is everything behind it.
         """
-        lru = self._lru.get(owner)
+        lru = self._lru.get(account)
         if not lru:
             return None
         head = next(iter(lru.values()))
-        return None if head.key in protected else head
+        if head.block.key in self._pinned and (
+            len(head.block.holders) == 1 or account == self._serving
+        ):
+            return None
+        return head
 
     def match(self, tenant: str, tokens: Sequence[int]) -> list[Block]:
         """Cached blocks covering the longest cached prefix of ``tokens``.
@@ -130,7 +202,7 @@ class PrefixCache:
         Read-only: recency and statistics are not changed.
         """
         hit: list[Block] = []
-        for key in block_hashes(tokens, self.block_size, self.policy.scope(tenant)):
+        for key in self._keys(tenant, tokens)[0]:
             block = self._blocks.get(key)
             if block is None:
                 break
@@ -143,64 +215,68 @@ class PrefixCache:
         self,
         tenant: str,
         tokens: Sequence[int],
+        now: Optional[float] = None,
         payload_fn: Optional[Callable[[int], Any]] = None,
     ) -> AccessResult:
         """Serve one prompt: reuse what is cached, then cache the rest.
 
-        ``payload_fn(i)`` supplies the payload for block index ``i`` and is
-        only called for blocks that are actually inserted.
+        ``now`` is the request's time in seconds; without it the clock simply
+        counts requests. ``payload_fn(i)`` supplies the payload for block
+        index ``i`` and is only called for blocks that are actually inserted.
         """
-        keys = block_hashes(tokens, self.block_size, self.policy.scope(tenant))
-        protected = set(keys)
+        if tenant == PUBLIC_ACCOUNT:
+            raise ValueError(f"{PUBLIC_ACCOUNT!r} is reserved")
+        self.clock = self.clock + 1.0 if now is None else float(now)
+        keys, n_shared = self._keys(tenant, tokens)
 
         hit = 0
         for key in keys:
             if key not in self._blocks:
                 break
             hit += 1
-
-        # Mark the reused blocks as recent before evicting anything, so this
-        # request can never evict the prefix it is about to build on.
-        self._touch_chain(keys[:hit])
-
         result = AccessResult(
             tenant=tenant,
             prompt_tokens=len(tokens),
             hit_blocks=hit,
             hit_tokens=hit * self.block_size,
-            inserted_blocks=0,
-            rejected_blocks=0,
         )
 
-        cached = hit
-        for i in range(hit, len(keys)):
-            allowed, victim = self.policy.choose(self, tenant, protected)
-            if not allowed:
-                break  # a block is useless without its parent, so stop here
-            if victim is not None:
-                result.evictions[victim.owner] += 1
-                self._evict(victim, evictor=tenant)
-            if self.free <= 0:
-                raise RuntimeError(f"policy {self.policy.name!r} admitted a block with no free space")
-            self._tick += 1
-            block = Block(
-                key=keys[i],
-                parent=keys[i - 1] if i > 0 else None,
-                owner=tenant,
-                tick=self._tick,
-                payload=payload_fn(i) if payload_fn else None,
-            )
-            self._blocks[block.key] = block
-            self._lru[tenant][block.key] = block
-            cached += 1
+        self._pinned, self._serving = set(keys), tenant
+        try:
+            # Mark every block of this prompt that is already cached as recent
+            # before evicting anything, so the request cannot evict its own prefix.
+            for key in reversed(keys):
+                block = self._blocks.get(key)
+                if block is not None:
+                    self._touch(block, tenant)
 
-        result.inserted_blocks = cached - hit
-        result.rejected_blocks = len(keys) - cached
+            cached = hit
+            for i in range(hit, len(keys)):
+                key = keys[i]
+                if key not in self._blocks:
+                    shared = i < n_shared
+                    payer = PUBLIC_ACCOUNT if shared and self.sharing == "shared_pool" else tenant
+                    if not self._make_room(payer, tenant, result):
+                        break  # a block is useless without its parent, so stop here
+                    block = Block(
+                        key=key,
+                        parent=keys[i - 1] if i > 0 else None,
+                        shared=shared,
+                        payload=payload_fn(i) if payload_fn else None,
+                    )
+                    self._blocks[key] = block
+                    self._add_hold(block, payer)
+                    result.inserted_blocks += 1
+                cached += 1
+            result.rejected_blocks = len(keys) - cached
 
-        # Final recency order: last block oldest, first block newest. A block
-        # is therefore always evicted before the blocks it depends on, and no
-        # cached block is ever left without its parent.
-        self._touch_chain(keys[:cached])
+            # Final recency order: last block oldest, first block newest. An
+            # account therefore always lets go of a block before the blocks it
+            # depends on.
+            for key in reversed(keys[:cached]):
+                self._touch(self._blocks[key], tenant)
+        finally:
+            self._pinned, self._serving = frozenset(), None
 
         st = self.stats[tenant]
         st.requests += 1
@@ -208,9 +284,10 @@ class PrefixCache:
         st.hit_tokens += result.hit_tokens
         st.inserted_blocks += result.inserted_blocks
         st.rejected_blocks += result.rejected_blocks
-        for owner in {tenant, *result.evictions}:
-            s = self.stats[owner]
-            s.peak_blocks = max(s.peak_blocks, self.usage(owner))
+        for account in {tenant, PUBLIC_ACCOUNT, *result.evictions}:
+            s = self.stats[account]
+            s.peak_usage = max(s.peak_usage, self.usage(account))
+        self.policy.observe(self, tenant, result.inserted_blocks)
         return result
 
     def reset_stats(self) -> None:
@@ -220,21 +297,62 @@ class PrefixCache:
 
     # --------------------------------------------------------------- internals
 
-    def _touch_chain(self, keys: Sequence[bytes]) -> None:
-        for key in reversed(keys):
-            block = self._blocks[key]
-            self._tick += 1
-            block.tick = self._tick
-            self._lru[block.owner].move_to_end(key)
+    def _keys(self, tenant: str, tokens: Sequence[int]) -> tuple[list[bytes], int]:
+        return chain_keys(tokens, self.block_size, self.policy.scope(tenant), self._public_keys)
 
-    def _evict(self, block: Block, evictor: str) -> None:
-        held = self.usage(block.owner)
-        del self._blocks[block.key]
-        del self._lru[block.owner][block.key]
-        st = self.stats[block.owner]
+    def _make_room(self, payer: str, tenant: str, result: AccessResult) -> bool:
+        """Ask the policy until ``payer`` may insert one block, or is refused."""
+        while True:
+            allowed, victim = self.policy.choose(self, payer)
+            if not allowed:
+                return False
+            if victim is None:
+                if self.free <= 0:
+                    raise RuntimeError(
+                        f"policy {self.policy.name!r} admitted a block with no free space"
+                    )
+                return True
+            result.evictions[victim.holder] += 1
+            self._evict(victim, payer, tenant)
+
+    def _touch(self, block: Block, tenant: str) -> None:
+        if block.shared and self.sharing == "split" and tenant not in block.holders:
+            self._add_hold(block, tenant)
+        own = block.holders.get(tenant)
+        for hold in (own,) if own is not None else tuple(block.holders.values()):
+            self._tick += 1
+            hold.tick = self._tick
+            self._lru[hold.holder].move_to_end(block.key)
+
+    def _add_hold(self, block: Block, account: str) -> None:
+        k = len(block.holders)
+        for other in block.holders:
+            self._held[other][k] -= 1
+            self._held[other][k + 1] += 1
+        self._held[account][k + 1] += 1
+        self._tick += 1
+        hold = Hold(block, account, self._tick)
+        block.holders[account] = hold
+        self._lru[account][block.key] = hold
+
+    def _evict(self, hold: Hold, payer: str, tenant: str) -> None:
+        block, victim = hold.block, hold.holder
+        usage_before = self.usage(victim)
+        k = len(block.holders)
+        del block.holders[victim]
+        del self._lru[victim][block.key]
+        self._held[victim][k] -= 1
+        for other in block.holders:
+            self._held[other][k] -= 1
+            self._held[other][k - 1] += 1
+        if not block.holders:
+            del self._blocks[block.key]
+
+        st = self.stats[victim]
         st.evicted_blocks += 1
-        if block.owner != evictor:
+        if victim != payer:
             st.evicted_by_others += 1
-            self.cross_evictions[(evictor, block.owner)] += 1
+            if victim != tenant:
+                self.cross_evictions[(tenant, victim)] += 1
         if self.on_evict is not None:
-            self.on_evict(block, evictor, held)
+            self.on_evict(hold, payer, usage_before)

@@ -30,7 +30,7 @@ def test_scoped_policies_never_reuse_across_tenants(policy):
 def test_scoped_hits_always_belong_to_the_requesting_tenant(policy, rng):
     cache = make_cache(policy)
     for tenant, tokens in random_workload(rng, 3000):
-        assert all(block.owner == tenant for block in cache.match(tenant, tokens))
+        assert all(set(block.holders) == {tenant} for block in cache.match(tenant, tokens))
         cache.access(tenant, tokens)
 
 

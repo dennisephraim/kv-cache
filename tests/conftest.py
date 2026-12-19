@@ -6,7 +6,7 @@ from kvcache import PrefixCache, make_policy
 
 BLOCK = 4  # small blocks keep the tests readable
 TENANTS = ["alice", "bob", "carol"]
-SCOPED = ["tenant_scoped", "fixed_quota", "borrowing"]
+SCOPED = ["tenant_scoped", "fixed_quota", "borrowing", "proportional", "fair_share"]
 ALL = ["global", *SCOPED]
 
 
@@ -16,8 +16,17 @@ def prompt(seed: int, blocks: int, extra: int = 0) -> list[int]:
     return [rng.randrange(50_000) for _ in range(blocks * BLOCK + extra)]
 
 
-def make_cache(policy_name: str, capacity: int = 60, tenants=TENANTS, **kw) -> PrefixCache:
-    return PrefixCache(capacity, make_policy(policy_name, tenants, capacity, **kw), block_size=BLOCK)
+def make_cache(
+    policy_name: str, capacity: int = 60, tenants=TENANTS, sharing: str = "first_inserter", **kw
+) -> PrefixCache:
+    policy = make_policy(policy_name, tenants, capacity, **kw)
+    return PrefixCache(capacity, policy, block_size=BLOCK, sharing=sharing)
+
+
+def flood(cache, tenant, requests, blocks=4, start=1000):
+    """Send ``requests`` prompts that have never been seen before."""
+    for i in range(requests):
+        cache.access(tenant, prompt(start + i, blocks))
 
 
 def random_workload(rng: random.Random, n: int, tenants=TENANTS, pool: int = 12):
