@@ -1,5 +1,7 @@
 # Tenant-Aware Prefix Caching for Multi-Tenant LLM Serving
 
+The project report is in [REPORT.md](REPORT.md) (also as `REPORT.pdf`).
+
 A shared LLM server caches the key/value vectors of prompt prefixes so that
 repeated prefixes are cheap. This project studies what happens when several
 tenants share that cache:
@@ -61,6 +63,8 @@ src/kvcache/realrun.py      the noisy-neighbour experiment on a real model
 examples/keys.example.json  example tenant and operator keys for the server
 tests/                      correctness tests
 results/                    sweep results (CSV) and figures; see results/README.md
+REPORT.md, REPORT.pdf       the project report
+scripts/build_report.py     rebuilds REPORT.pdf from REPORT.md
 ```
 
 ## Running
@@ -169,4 +173,4 @@ the absolute latency of any real serving engine.
 - [x] Trace-driven simulator
 - [x] Parameter sweeps and plots
 - [x] Real-model engine, HTTP server and real-model experiment
-- [ ] Report
+- [x] Report (`REPORT.md`; rebuild the PDF with `python3 scripts/build_report.py`)

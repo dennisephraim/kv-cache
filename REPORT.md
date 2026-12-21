@@ -270,7 +270,8 @@ victim's slowdown rises from 1.1 to 4.6 as the noisy tenant goes from 0.5 to
 12 requests per second. It also grows with prefix length, from 1.8 at 128
 tokens to 8.4 at 2048 tokens with cache pressure held constant, because each
 lost entry costs more to recompute. Under every policy with capacity
-protection the victim's coverage does not depend on the neighbour at all.
+protection the victim's coverage stays at 0.85 or above whatever the
+neighbour's rate.
 
 The slowdown of 1.2 shown for `borrowing` and `proportional` is not
 interference. Running alone under those policies the victim may use the whole
