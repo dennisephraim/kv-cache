@@ -53,7 +53,10 @@ src/kvcache/policies.py     the six policies
 src/kvcache/workload.py     synthetic tenants: benign, noisy, mixed
 src/kvcache/sim.py          trace-driven simulator and latency cost model
 src/kvcache/experiments.py  named scenarios, multi-seed runs, summary tables
+src/kvcache/sweeps.py       parameter sweeps over those scenarios
+src/kvcache/plots.py        figures from sweep results
 tests/                      correctness tests
+results/                    sweep results (CSV) and figures; see results/README.md
 ```
 
 ## Running
@@ -81,6 +84,19 @@ PYTHONPATH=src python3 -m kvcache.experiments noisy_neighbor --seeds 5
 | `noisy_neighbor` | How much does a flooding tenant hurt a well-behaved one under each policy? |
 | `three_tenants` | Who gets the space an idle tenant is not using? |
 | `shared_prompt` | Who should pay for a system prompt most tenants use? |
+| `diverse_tenant` | What does penalising cache writes cost a legitimate tenant? |
+| `reuse_cost` | What does reuse isolation give up when tenants send identical prefixes? |
+
+Rerun every sweep and redraw every figure (about four minutes on four cores;
+figures need `pip install matplotlib`):
+
+```bash
+PYTHONPATH=src python3 -m kvcache.sweeps all --seeds 5 --out results
+```
+
+```bash
+PYTHONPATH=src python3 -m kvcache.plots --results results
+```
 
 ## Scope of the simulator's conclusions
 
@@ -97,5 +113,6 @@ the absolute latency of any real serving engine.
 - [x] Correctness tests
 - [x] Workload generator
 - [x] Trace-driven simulator
+- [x] Parameter sweeps and plots
 - [ ] Real-model server
-- [ ] Parameter sweeps, plots and report
+- [ ] Report

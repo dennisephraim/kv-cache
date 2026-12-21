@@ -37,7 +37,7 @@ from typing import Callable, Iterable, Optional, Sequence
 
 from .policies import POLICY_NAMES
 from .sim import CacheConfig, CostModel, RunResult, TenantMetrics, percentile, simulate_policy
-from .workload import Workload, benign, noisy
+from .workload import TenantProfile, Workload, benign, noisy
 
 ALL_TENANTS = "(all)"
 
@@ -57,6 +57,8 @@ class Scenario:
     cases: tuple[Case, ...]
     warmup: float = 60.0  # seconds excluded from measurement
     cost: CostModel = CostModel()
+    # Tenants to also run alone as the "no interference" baseline (None = all).
+    solo_tenants: Optional[tuple[str, ...]] = None
 
 
 def policy_cases(config: CacheConfig, policies: Iterable[str] = POLICY_NAMES) -> tuple[Case, ...]:
@@ -92,10 +94,17 @@ def noisy_neighbor(
         "sending a new prefix on every request.",
         workload,
         policy_cases(CacheConfig(capacity_blocks)),
+        solo_tenants=("victim",),
     )
 
 
-def three_tenants(capacity_blocks: int = 1200, duration: float = 300.0) -> Scenario:
+def three_tenants(
+    capacity_blocks: int = 1200,
+    heavy_prefixes: int = 20,
+    half_life: float = 60.0,
+    duration: float = 300.0,
+    policies: Iterable[str] = POLICY_NAMES,
+) -> Scenario:
     """Who gets the space an idle tenant is not using?
 
     ``heavy`` needs more than an even share, ``light`` needs far less, and
@@ -106,7 +115,7 @@ def three_tenants(capacity_blocks: int = 1200, duration: float = 300.0) -> Scena
     def workload(seed: int) -> Workload:
         return Workload(
             (
-                benign("heavy", 4.0, prefix_count=20),
+                benign("heavy", 4.0, prefix_count=heavy_prefixes),
                 benign("light", 0.2, prefix_count=2, suffix_tokens=16),
                 noisy("noisy", 10.0),
             ),
@@ -114,20 +123,25 @@ def three_tenants(capacity_blocks: int = 1200, duration: float = 300.0) -> Scena
             seed=seed,
         )
 
-    config = CacheConfig(capacity_blocks)
     return Scenario(
         "three_tenants",
         "One tenant needs more than an even share, one needs much less, one floods.",
         workload,
-        policy_cases(config),
+        policy_cases(CacheConfig(capacity_blocks, half_life=half_life), policies),
+        solo_tenants=("heavy", "light"),
     )
 
 
-def shared_prompt(capacity_blocks: int = 512, duration: float = 300.0) -> Scenario:
+SHARING_CASES = ("not shared", "first_inserter", "split", "shared_pool")
+
+
+def shared_prompt(
+    capacity_blocks: int = 512, public_tokens: int = 1024, duration: float = 300.0
+) -> Scenario:
     """Who pays for a system prompt that most tenants use?
 
     Four well-behaved tenants with fixed quotas of 128 blocks. Three of them
-    start every prompt with the same 1024-token system prompt (64 blocks) and
+    start every prompt with the same system prompt (64 blocks by default) and
     then need 96 blocks for their own prefixes. The fourth, ``loner``, does not
     use the system prompt and needs 112 blocks for its own prefixes.
     """
@@ -135,13 +149,13 @@ def shared_prompt(capacity_blocks: int = 512, duration: float = 300.0) -> Scenar
     def workload(seed: int) -> Workload:
         users = [benign(f"user{i}", 2.0, prefix_count=6, prefix_tokens=256) for i in (1, 2, 3)]
         loner = benign("loner", 2.0, prefix_count=7, prefix_tokens=256, use_public=False)
-        return Workload((*users, loner), duration=duration, public_tokens=1024, seed=seed)
+        return Workload((*users, loner), duration=duration, public_tokens=public_tokens, seed=seed)
 
     base = CacheConfig(capacity_blocks)
     cases = [Case("not shared", "fixed_quota", replace(base, register_public=False))]
     cases += [
         Case(sharing, "fixed_quota", replace(base, sharing=sharing))
-        for sharing in ("first_inserter", "split", "shared_pool")
+        for sharing in SHARING_CASES[1:]
     ]
     return Scenario(
         "shared_prompt",
@@ -151,10 +165,69 @@ def shared_prompt(capacity_blocks: int = 512, duration: float = 300.0) -> Scenar
     )
 
 
+def diverse_tenant(
+    capacity_blocks: int = 1024, new_fraction: float = 0.4, duration: float = 300.0
+) -> Scenario:
+    """What does penalising cache writes cost a legitimate tenant?
+
+    ``explorer`` is not misbehaving: it reuses a small set of prefixes most of
+    the time, but ``new_fraction`` of its requests bring a prefix nobody has
+    seen (think of documents attached to a question). ``steady`` only ever
+    reuses, and would like more than half of the cache.
+    """
+
+    def workload(seed: int) -> Workload:
+        return Workload(
+            (
+                benign("steady", 4.0, prefix_count=18),
+                TenantProfile("explorer", 4.0, prefix_count=6, reuse_prob=1.0 - new_fraction),
+            ),
+            duration=duration,
+            seed=seed,
+        )
+
+    policies = ("tenant_scoped", "fixed_quota", "borrowing", "proportional", "fair_share")
+    return Scenario(
+        "diverse_tenant",
+        "A tenant whose prompts are partly new shares the cache with one that only reuses.",
+        workload,
+        policy_cases(CacheConfig(capacity_blocks), policies),
+    )
+
+
+def reuse_cost(
+    capacity_blocks: int = 1024, common_prob: float = 0.5, duration: float = 300.0
+) -> Scenario:
+    """What does reuse isolation give up when tenants really do send the same prefixes?
+
+    Four well-behaved tenants. Some of their requests use a prefix from a pool
+    of eight that all tenants draw from; nobody has registered that pool as
+    public. Stored once, everything fits. Stored once per tenant, it does not.
+    """
+
+    def workload(seed: int) -> Workload:
+        return Workload(
+            tuple(benign(f"tenant{i}", 3.0, prefix_count=4, common_prob=common_prob) for i in (1, 2, 3, 4)),
+            duration=duration,
+            common_count=8,
+            seed=seed,
+        )
+
+    return Scenario(
+        "reuse_cost",
+        "Four tenants send some prefixes that are identical across tenants but not registered as public.",
+        workload,
+        policy_cases(CacheConfig(capacity_blocks), ("global", "tenant_scoped", "fixed_quota", "borrowing")),
+        solo_tenants=(),
+    )
+
+
 SCENARIOS: dict[str, Callable[..., Scenario]] = {
     "noisy_neighbor": noisy_neighbor,
     "three_tenants": three_tenants,
     "shared_prompt": shared_prompt,
+    "diverse_tenant": diverse_tenant,
+    "reuse_cost": reuse_cost,
 }
 
 
@@ -179,9 +252,10 @@ TENANT_METRICS = (
 SYSTEM_METRICS = ("coverage", "worst_coverage", "best_coverage", "utilization", "throughput_rps")
 
 
-def _tenant_row(m: TenantMetrics, solo: TenantMetrics) -> dict:
+def _tenant_row(m: TenantMetrics, solo: Optional[TenantMetrics]) -> dict:
+    """``solo`` is the same tenant running alone, or None if that was not simulated."""
     prefill = mean(m.prefill_ms) if m.prefill_ms else math.nan
-    solo_prefill = mean(solo.prefill_ms) if solo.prefill_ms else math.nan
+    solo_prefill = mean(solo.prefill_ms) if solo and solo.prefill_ms else math.nan
     return {
         "requests": m.requests,
         "coverage": m.coverage,
@@ -195,7 +269,7 @@ def _tenant_row(m: TenantMetrics, solo: TenantMetrics) -> dict:
         "ttft_p99_ms": percentile(m.ttft_ms, 99),
         "usage_blocks": m.mean_usage,
         "evicted_by_others": m.evicted_by_others,
-        "solo_coverage": solo.coverage,
+        "solo_coverage": solo.coverage if solo else math.nan,
         "solo_prefill_mean_ms": solo_prefill,
         "slowdown": prefill / solo_prefill,
     }
@@ -221,11 +295,12 @@ def run_scenario(scenario: Scenario, seeds: Sequence[int], progress=None) -> lis
             if progress:
                 progress(f"seed {seed}: {case.label}")
             shared, solo = simulate_policy(
-                case.policy, workload, case.config, scenario.cost, scenario.warmup
+                case.policy, workload, case.config, scenario.cost, scenario.warmup, scenario.solo_tenants
             )
             key = {"scenario": scenario.name, "case": case.label, "seed": seed}
             for tenant, metrics in shared.tenants.items():
-                rows.append({**key, "tenant": tenant, **_tenant_row(metrics, solo[tenant].tenants[tenant])})
+                alone = solo[tenant].tenants[tenant] if tenant in solo else None
+                rows.append({**key, "tenant": tenant, **_tenant_row(metrics, alone)})
             rows.append({**key, "tenant": ALL_TENANTS, **_system_row(shared)})
     return rows
 
