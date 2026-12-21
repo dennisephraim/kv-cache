@@ -11,6 +11,7 @@ requires-python = ">=3.10"
 [project.optional-dependencies]
 dev = ["pytest"]
 plots = ["matplotlib"]
+model = ["torch", "transformers"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

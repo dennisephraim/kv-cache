@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import textwrap
 from collections import defaultdict
@@ -97,10 +98,13 @@ def load(path: str) -> Rows:
         for row in csv.DictReader(f):
             parsed = {}
             for key, value in row.items():
-                if key in ("sweep", "scenario", "case", "tenant"):
-                    parsed[key] = value
-                else:
-                    parsed[key] = float(value) if value not in ("", None) else float("nan")
+                if value in ("", None):
+                    parsed[key] = float("nan")
+                    continue
+                try:
+                    parsed[key] = float(value)
+                except ValueError:
+                    parsed[key] = value  # a name: sweep, scenario, case, tenant, source
             rows.append(parsed)
     return rows
 
@@ -260,7 +264,7 @@ def finish(fig, title: str, subtitle: str, path: str, legend_rows: int = 0) -> N
     """Panel legends, title block above the panels, then save."""
     _panel_legends(fig)
     width, height = fig.get_size_inches()
-    lines = textwrap.wrap(subtitle, int(width * 14.5))
+    lines = textwrap.wrap(subtitle, int(width * 13.5))
     fig.suptitle(title, x=0.012, y=1 - 0.08 / height, ha="left", va="top", fontsize=13, fontweight="bold")
     fig.text(0.012, 1 - 0.42 / height, "\n".join(lines), ha="left", va="top", fontsize=9.5,
              color=INK_2, linespacing=1.35)  # fmt: skip
@@ -422,6 +426,44 @@ def fig_latency_percentiles(rows: Rows, path: str) -> None:
            path, legend_rows=1)  # fmt: skip
 
 
+def fig_real_vs_simulated(rows: Rows, meta: dict, path: str) -> None:
+    """Measured latency on a real model next to the simulator's prediction."""
+    victim = [r for r in rows if r["tenant"] == "victim"]
+    policies = [p for p in POLICY_NAMES if any(r["case"] == p for r in victim)]
+    sources = (("measured", "", SLOTS[0]), ("simulated", " (simulated)", SLOTS[1]))
+    fig, axes = plt.subplots(1, 2, figsize=SIZE)
+    for ax, (title, metric) in zip(
+        axes,
+        (("Victim's mean time to prepare a prompt", "prefill_mean_ms"),
+         ("Victim's 95th-percentile time to first token", "ttft_p95_ms")),
+    ):  # fmt: skip
+        for j, policy in enumerate(policies):
+            for i, (_, suffix, color) in enumerate(sources):
+                values = [r[metric] for r in victim if r["case"] == policy + suffix]
+                x = j + (i - 0.5) * 0.36
+                ax.bar(x, sum(values) / len(values), width=0.32, color=color, zorder=3)
+                ax.scatter([x] * len(values), values, s=22, color=INK, edgecolors=SURFACE,
+                           linewidths=1, zorder=4)  # fmt: skip
+        ax.set_xticks(range(len(policies)), [LABELS[p].replace(" ", "\n").replace("-", "-\n") for p in policies],
+                      fontsize=8.5)  # fmt: skip
+        ax.grid(axis="x", visible=False)
+        ax.set_ylabel("Milliseconds")
+        ax.set_ylim(bottom=0)
+        ax.set_title(title, pad=10)
+    width, height = fig.get_size_inches()
+    handles = [plt.Rectangle((0, 0), 1, 1, color=color) for _, _, color in sources]
+    handles.append(Line2D([], [], marker="o", color=INK, markeredgecolor=SURFACE, linestyle="", markersize=6))
+    fig.legend(handles, ["measured on the model", "simulator with the fitted cost model", "one seed"],
+               loc="upper left", bbox_to_anchor=(0.008, 1 - 0.88 / height), ncol=3, frameon=False,
+               fontsize=9.5, labelcolor=INK_2, borderaxespad=0, handlelength=1.2, columnspacing=1.8)  # fmt: skip
+    cost = meta["fitted_cost_model"]
+    finish(fig, "The simulator reproduces latency measured on a real model once its three costs are fitted",
+           f"Noisy-neighbour experiment on {meta['model']} ({meta['weights']} weights, {meta['threads']} CPU "
+           f"threads). Fitted costs: {cost['miss_ms_per_token']:.2f} ms per computed token, "
+           f"{cost['hit_ms_per_token']:.3f} ms per reused token, {cost['overhead_ms']:.0f} ms per request. "
+           f"Bars are means of {meta['seeds']} seeds.", path, legend_rows=1)  # fmt: skip
+
+
 # (results file, figure function, figure file)
 FIGURES = (
     ("cache_pressure", fig_cache_pressure, "cache_pressure.png"),
@@ -450,6 +492,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             continue
         draw(load(source), os.path.join(out, filename))
         print(f"wrote {os.path.join(out, filename)}")
+    real_rows, real_meta = (os.path.join(args.results, "real", name) for name in ("rows.csv", "meta.json"))
+    if os.path.exists(real_rows) and os.path.exists(real_meta):
+        with open(real_meta) as f:
+            fig_real_vs_simulated(load(real_rows), json.load(f), os.path.join(out, "real_vs_simulated.png"))
+        print(f"wrote {os.path.join(out, 'real_vs_simulated.png')}")
     return 0
 
 

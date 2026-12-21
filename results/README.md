@@ -1,9 +1,14 @@
-# Simulator results
+# Results
 
-Everything here was produced by the simulator: no model was run. Latency comes
-from a fixed cost per token (0.1 ms for a computed token, 0.002 ms for a cached
-one, 2 ms per request), and requests are served one at a time. The findings
-describe how the policies allocate and evict under that cost model.
+Two kinds of results are here.
+
+**Simulator sweeps** (everything except `real/`). No model was run. Latency
+comes from a fixed cost per token (0.1 ms for a computed token, 0.002 ms for a
+cached one, 2 ms per request), and requests are served one at a time. The
+findings describe how the policies allocate and evict under that cost model.
+
+**Real-model measurement** (`real/`). The noisy-neighbour experiment run on an
+actual model with real key/value tensors and a clock. See the last section.
 
 Each sweep ran 5 seeds per value. Lines are means; bands are 95% confidence
 intervals. In a legend, `a = b` means the two cases gave identical numbers and
@@ -32,6 +37,7 @@ PYTHONPATH=src python3 -m kvcache.plots --results results
 | `prompt_length.csv` | `figures/prompt_length.png` | Length of the shared system prompt |
 | `diverse_tenant.csv` | `figures/diverse_tenant.png` | How much of a legitimate tenant's workload is new |
 | `reuse_cost.csv` | `figures/reuse_cost.png` | How often tenants send identical, unregistered prefixes |
+| `real/rows.csv`, `real/meta.json` | `figures/real_vs_simulated.png` | Nothing: measured on a model, next to the simulator |
 
 Each CSV has one row per value (`x`), seed, case and tenant. The tenant
 `(all)` holds whole-system numbers.
@@ -71,3 +77,56 @@ Each CSV has one row per value (`x`), seed, case and tenant. The tenant
    Paying for it alone costs the first inserter as much as not sharing at all;
    a shared pool taxes the tenant that never uses the prompt; splitting does
    neither.
+
+## Real-model measurement
+
+Regenerate (about 25 minutes on four CPU cores; needs `pip install torch transformers`):
+
+```bash
+PYTHONPATH=src python3 -m kvcache.realrun --random-model smollm2-135m
+```
+
+**Setup.** The architecture of SmolLM2-135M (134.5 million parameters) with
+random weights, on 4 CPU threads of a shared cloud machine. Latency and memory
+depend on the architecture, not on the weight values, so the timings are valid
+for that architecture; no real weights were available in the environment the
+run was made in. The cache holds 256 blocks of 16 tokens, which is 189 MB of
+real tensors (46 KB per token). The victim reuses 8 prefixes of 192 tokens;
+the noisy tenant sends a new one each request at four times the rate; 3 seeds.
+
+**Calibration.** Timing prompts of 64 to 512 tokens with none, half or all of
+the prompt cached gives 0.64 ms per computed token, 0.005 ms per reused token
+and 39 ms per request (R squared 0.99). That cost model, which never saw the
+experiment's requests, predicts their individual latencies with a median error
+of 11%.
+
+**Measured against simulated, victim tenant:**
+
+| Policy | Coverage | Mean prefill, measured | Mean prefill, simulated | TTFT p95, measured | TTFT p95, simulated |
+|---|---|---|---|---|---|
+| `global` | 0.27 | 158 ms | 160 ms | 581 ms | 616 ms |
+| `tenant_scoped` | 0.27 | 151 ms | 160 ms | 579 ms | 616 ms |
+| `fixed_quota` | 0.60 | 109 ms | 106 ms | 502 ms | 510 ms |
+| `borrowing` | 0.60 | 108 ms | 106 ms | 519 ms | 510 ms |
+| `proportional` | 0.60 | 109 ms | 106 ms | 504 ms | 510 ms |
+| `fair_share` | 0.72 | 92 ms | 86 ms | 430 ms | 476 ms |
+
+10. **The simulator's latency model holds on a real model.** With three fitted
+    numbers it predicts the measured mean prefill within 6% and the
+    95th-percentile time to first token within 11% for every policy, and the
+    ordering of the policies is the same.
+
+**What this does and does not show.**
+
+- Coverage is identical in both columns by construction: the same cache code
+  makes the eviction decisions. The measurement checks the latency model, the
+  correctness of reusing stored tensors, and the memory accounting, not the
+  eviction behaviour.
+- Timing on a shared machine drifts. `global` and `tenant_scoped` do exactly
+  the same thing in this experiment and still differ by 5% (158 ms and 151 ms).
+  Differences smaller than that are noise.
+- Only about 60 victim requests per seed are measured, so tail latency is
+  rough. The 95% confidence interval on the victim's TTFT p95 is around
+  plus or minus 100 to 400 ms.
+- One small model, CPU only, random weights, one request at a time. Absolute
+  latencies say nothing about a production GPU server.

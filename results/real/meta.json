@@ -1,0 +1,46 @@
+{
+  "model": "smollm2-135m",
+  "weights": "random",
+  "parameters_millions": 134.5,
+  "device": "cpu",
+  "threads": 4,
+  "machine": "x86_64",
+  "torch": "2.16.0+cu132",
+  "seeds": 3,
+  "settings": {
+    "policies": "global,tenant_scoped,fixed_quota,borrowing,proportional,fair_share",
+    "seeds": 3,
+    "duration": 75.0,
+    "warmup": 15.0,
+    "victim_rate": 1.0,
+    "noisy_rate": 4.0,
+    "prefix_count": 8,
+    "prefix_tokens": 192,
+    "suffix_tokens": 64,
+    "capacity_blocks": 256,
+    "block_size": 16,
+    "target_load": 0.7,
+    "threads": null,
+    "device": "cpu"
+  },
+  "uncached_prompt_ms": 259.8574250000638,
+  "time_scale": 1.8561244642861703,
+  "kv_bytes_per_token": 46080,
+  "capacity_mb": 188.74368,
+  "peak_cache_mb": {
+    "global": 188.74368,
+    "tenant_scoped": 188.74368,
+    "fixed_quota": 188.74368,
+    "borrowing": 188.74368,
+    "proportional": 188.74368,
+    "fair_share": 188.74368
+  },
+  "fitted_cost_model": {
+    "miss_ms_per_token": 0.6438494196464867,
+    "hit_ms_per_token": 0.004618785123863737,
+    "overhead_ms": 39.275838827137065
+  },
+  "fit_r_squared": 0.9874918649949397,
+  "experiment_requests": 7668,
+  "median_prediction_error": 0.11430040342493795
+}

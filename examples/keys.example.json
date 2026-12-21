@@ -1,0 +1,7 @@
+{
+  "tenants": {
+    "alice": "sk-alice-change-me",
+    "bob": "sk-bob-change-me"
+  },
+  "admin_key": "sk-admin-change-me"
+}

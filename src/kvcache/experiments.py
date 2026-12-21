@@ -334,7 +334,7 @@ def summarize(rows: Iterable[dict]) -> list[dict]:
     for (scenario, case, tenant), group in groups.items():
         summary = {"scenario": scenario, "case": case, "tenant": tenant, "seeds": len(group)}
         for metric in TENANT_METRICS if tenant != ALL_TENANTS else SYSTEM_METRICS:
-            summary[metric], summary[metric + "_ci"] = mean_ci([r[metric] for r in group])
+            summary[metric], summary[metric + "_ci"] = mean_ci([r.get(metric, math.nan) for r in group])
         out.append(summary)
     return out
 

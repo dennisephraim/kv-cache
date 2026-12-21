@@ -27,11 +27,17 @@ and eviction behaviour under this cost model.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
-from .cache import PUBLIC_ACCOUNT, PrefixCache
+from .cache import PUBLIC_ACCOUNT, AccessResult, PrefixCache
 from .policies import make_policy
-from .workload import Workload
+from .workload import Request, Workload
+
+# Serves one request at a given start time. Returns what the cache did, the
+# time until the first token (ms) and the time until the server was free again
+# (ms). The simulator takes both times from a cost model; the real-model engine
+# measures them.
+Serve = Callable[[Request, float], tuple[AccessResult, float, float]]
 
 
 @dataclass(frozen=True)
@@ -134,6 +140,11 @@ class RunResult:
     measured_seconds: float = 0.0
 
     @property
+    def server_load(self) -> float:
+        """Fraction of the measured time the server spent preparing prompts."""
+        return self.busy_seconds / self.measured_seconds if self.measured_seconds else float("nan")
+
+    @property
     def utilization(self) -> float:
         """Average fraction of the cache that holds something."""
         return self.used_sum / self.samples / self.capacity_blocks if self.samples else 0.0
@@ -153,28 +164,36 @@ class RunResult:
         return sum(t.hit_tokens for t in self.tenants.values()) / prompt if prompt else 0.0
 
 
-def simulate(
+def replay(
     workload: Workload,
     cache: PrefixCache,
-    cost: CostModel = CostModel(),
+    serve: Serve,
     warmup: float = 0.0,
     queue: bool = True,
+    time_scale: float = 1.0,
 ) -> RunResult:
-    """Replay ``workload`` on ``cache``. Requests before ``warmup`` seconds are not measured."""
+    """Feed ``workload`` to ``serve`` in arrival order and collect the measurements.
+
+    Requests are handled one at a time. With ``queue`` on, a request that
+    arrives while the server is busy waits, and its time to first token
+    includes the wait. ``time_scale`` stretches arrival times (2.0 = requests
+    arrive half as often); ``warmup`` is in unstretched seconds and excludes
+    the first part of the run from the measurements.
+    """
     accounts = [*workload.tenant_names, PUBLIC_ACCOUNT]
     result = RunResult(
         policy=cache.policy.name,
         capacity_blocks=cache.capacity,
         tenants={name: TenantMetrics() for name in workload.tenant_names},
-        measured_seconds=max(workload.duration - warmup, 0.0),
+        measured_seconds=max(workload.duration - warmup, 0.0) * time_scale,
     )
     server_free = 0.0
     lost_before: dict[str, int] = {}
     for request in workload.requests():
-        start = max(request.time, server_free) if queue else request.time
-        access = cache.access(request.tenant, request.tokens, now=start)
-        prefill = cost.prefill_ms(access.hit_tokens, access.miss_tokens)
-        server_free = start + prefill / 1000
+        arrival = request.time * time_scale
+        start = max(arrival, server_free) if queue else arrival
+        access, prefill, busy = serve(request, start)
+        server_free = start + busy / 1000
 
         if request.time < warmup:
             lost_before = {a: cache.stats[a].evicted_by_others for a in accounts}
@@ -185,8 +204,8 @@ def simulate(
         m.hit_tokens += access.hit_tokens
         m.reusable_tokens += request.reusable_tokens
         m.prefill_ms.append(prefill)
-        m.ttft_ms.append((start - request.time) * 1000 + prefill)
-        result.busy_seconds += prefill / 1000
+        m.ttft_ms.append((start - arrival) * 1000 + prefill)
+        result.busy_seconds += busy / 1000
         result.used_sum += cache.used
         result.samples += 1
         for name, metrics in result.tenants.items():
@@ -196,6 +215,24 @@ def simulate(
     for name, metrics in result.tenants.items():
         metrics.evicted_by_others = cache.stats[name].evicted_by_others - lost_before.get(name, 0)
     return result
+
+
+def simulate(
+    workload: Workload,
+    cache: PrefixCache,
+    cost: CostModel = CostModel(),
+    warmup: float = 0.0,
+    queue: bool = True,
+    time_scale: float = 1.0,
+) -> RunResult:
+    """Replay ``workload`` on ``cache``, taking latency from the cost model."""
+
+    def serve(request: Request, start: float) -> tuple[AccessResult, float, float]:
+        access = cache.access(request.tenant, request.tokens, now=start)
+        prefill = cost.prefill_ms(access.hit_tokens, access.miss_tokens)
+        return access, prefill, prefill
+
+    return replay(workload, cache, serve, warmup, queue, time_scale)
 
 
 def simulate_policy(

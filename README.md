@@ -55,6 +55,10 @@ src/kvcache/sim.py          trace-driven simulator and latency cost model
 src/kvcache/experiments.py  named scenarios, multi-seed runs, summary tables
 src/kvcache/sweeps.py       parameter sweeps over those scenarios
 src/kvcache/plots.py        figures from sweep results
+src/kvcache/engine.py       real-model engine: the cache holding real key/value tensors
+src/kvcache/server.py       HTTP server; tenants are identified by API key
+src/kvcache/realrun.py      the noisy-neighbour experiment on a real model
+examples/keys.example.json  example tenant and operator keys for the server
 tests/                      correctness tests
 results/                    sweep results (CSV) and figures; see results/README.md
 ```
@@ -98,6 +102,56 @@ PYTHONPATH=src python3 -m kvcache.sweeps all --seeds 5 --out results
 PYTHONPATH=src python3 -m kvcache.plots --results results
 ```
 
+## Running a real model
+
+The engine, server and real-model experiment need PyTorch and transformers:
+
+```bash
+pip install torch transformers
+```
+
+The same cache and policies are used, but each cached block now holds the
+model's real key/value tensors, a hit skips real computation, and time is
+measured with a clock.
+
+Run the noisy-neighbour experiment on a real model, then compare it with the
+simulator (results go to `results/real/`):
+
+```bash
+PYTHONPATH=src python3 -m kvcache.realrun --model HuggingFaceTB/SmolLM2-135M --seeds 2
+```
+
+Without internet access to the Hugging Face hub, build the same architecture
+with random weights instead. Latency and memory depend on the architecture,
+not the weight values, so the measurements are still valid; only the generated
+text is noise:
+
+```bash
+PYTHONPATH=src python3 -m kvcache.realrun --random-model smollm2-135m --seeds 2
+```
+
+Start the HTTP server:
+
+```bash
+PYTHONPATH=src python3 -m kvcache.server --model HuggingFaceTB/SmolLM2-135M --keys examples/keys.example.json --policy borrowing
+```
+
+Send a request as one tenant:
+
+```bash
+curl -s localhost:8000/v1/completions -H "Authorization: Bearer sk-alice-change-me" -d '{"prompt": "You are a helpful assistant. What is a cache?", "max_tokens": 16}'
+```
+
+The tenant is taken from the API key and nothing else; a `tenant` field in the
+request body is ignored. `usage.cached_tokens` in the reply says how much of
+the prompt came from the cache. Send the same request twice to see it change.
+
+Operator view of the cache (who holds what, who evicted whom):
+
+```bash
+curl -s localhost:8000/admin/stats -H "Authorization: Bearer sk-admin-change-me"
+```
+
 ## Scope of the simulator's conclusions
 
 The simulator does not run a model. It converts cache hits and misses into
@@ -114,5 +168,5 @@ the absolute latency of any real serving engine.
 - [x] Workload generator
 - [x] Trace-driven simulator
 - [x] Parameter sweeps and plots
-- [ ] Real-model server
+- [x] Real-model engine, HTTP server and real-model experiment
 - [ ] Report
