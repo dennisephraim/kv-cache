@@ -209,15 +209,18 @@ def line_panel(
     ax.kv_legend = (handles, labels) if len(labels) > 1 else ([], [])
 
 
-def reference(ax, value: float, label: str, vertical: bool = False, where: str = "end") -> None:
+def reference(
+    ax, value: float, label: str, vertical: bool = False, where: str = "end",
+    fontsize: float = 8.5, linewidth: float = 1.5,
+) -> None:  # fmt: skip
     """A dashed reference line with its name written beside it.
 
     ``where`` places the name: for a horizontal line ``end`` (right, above),
     ``start`` (left, above) or ``below`` (right, below); for a vertical line
     ``end`` (top) or ``start`` (bottom).
     """
-    kwargs = dict(color=INK_2, linewidth=1.5, linestyle=(0, (4, 3)), zorder=2)
-    text = dict(textcoords="offset points", color=INK_2, fontsize=8.5)
+    kwargs = dict(color=INK_2, linewidth=linewidth, linestyle=(0, (4, 3)), zorder=2)
+    text = dict(textcoords="offset points", color=INK_2, fontsize=fontsize)
     if vertical:
         ax.axvline(value, **kwargs)
         top = where != "start"
@@ -464,6 +467,127 @@ def fig_real_vs_simulated(rows: Rows, meta: dict, path: str) -> None:
            f"Bars are means of {meta['seeds']} seeds.", path, legend_rows=1)  # fmt: skip
 
 
+# ------------------------------------------------ figures for the paper
+#
+# Compact versions for one column of a two-column page: no title or subtitle in
+# the image (the caption carries them), small type, vector output.
+
+COLUMN = 3.33  # inches
+PAPER_RC = {
+    "font.size": 7.5, "axes.labelsize": 7.5, "axes.titlesize": 7.5, "axes.titleweight": "normal",
+    "xtick.labelsize": 7, "ytick.labelsize": 7, "grid.linewidth": 0.5, "axes.linewidth": 0.6,
+    "pdf.fonttype": 42,  # embed real fonts so the text stays sharp and selectable
+}  # fmt: skip
+SHORT = {"global": "global", "tenant_scoped": "scoped", "fixed_quota": "quota", "borrowing": "borrow",
+         "proportional": "prop.", "fair_share": "fair"}  # fmt: skip
+
+
+def paper_lines(ax, data: Series, styles: dict, ylim: tuple, logx: bool = False,
+                percent_x: bool = False, xticks: Optional[Sequence[float]] = None):  # fmt: skip
+    """Draw lines for one compact panel; returns (handles, labels) for a legend."""
+    handles, labels = [], []
+    for names, points, identical in merge_overlapping(data, list(styles), 0.02 * (ylim[1] - ylim[0])):
+        color, marker = styles[names[0]]
+        xs, means = [p[0] for p in points], [p[1] for p in points]
+        cis = [0 if p[2] != p[2] else p[2] for p in points]
+        ax.fill_between(xs, [m - c for m, c in zip(means, cis)], [m + c for m, c in zip(means, cis)],
+                        color=color, alpha=0.15, linewidth=0)  # fmt: skip
+        (line,) = ax.plot(xs, means, color=color, linewidth=1.4, marker=marker, markersize=4.5,
+                          markeredgecolor=SURFACE, markeredgewidth=0.8, zorder=3)  # fmt: skip
+        handles.append(line)
+        labels.append((" = " if identical else " ≈ ").join(LABELS.get(n, n) for n in names))
+    if logx:
+        ax.set_xscale("log")
+        ax.xaxis.set_minor_locator(NullLocator())
+    ax.set_xticks(xticks if xticks is not None else sorted({p[0] for pts in data.values() for p in pts}))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0%}" if percent_x else f"{v:g}"))
+    ax.grid(axis="x", visible=False)
+    ax.set_ylim(*ylim)
+    return handles, labels
+
+
+def _paper_save(fig, path: str) -> None:
+    fig.savefig(path, bbox_inches="tight", pad_inches=0.02)
+    plt.close(fig)
+
+
+def _legend_above(ax, handles, labels, ncol: int) -> None:
+    """A frameless legend just above the plot area, reading row by row."""
+    ax.legend(_row_major(handles, ncol), _row_major(labels, ncol), loc="lower left",
+              bbox_to_anchor=(-0.02, 1.0), ncol=ncol, frameon=False, labelcolor=INK_2, fontsize=6.5,
+              handlelength=2, columnspacing=1.2, labelspacing=0.25, borderaxespad=0.2)  # fmt: skip
+
+
+def paper_cache_pressure(rows: Rows, path: str) -> None:
+    fig, ax = plt.subplots(figsize=(COLUMN, 2.35))
+    handles, labels = paper_lines(ax, series(rows, tenant("victim", "coverage")), POLICY_STYLE, (0, 1), logx=True)
+    reference(ax, MOST, "maximum: 0.89", where="start", fontsize=6.5, linewidth=0.9)
+    ax.set_xlabel("Cache capacity (blocks)")
+    ax.set_ylabel("Victim's coverage")
+    _legend_above(ax, handles, labels, ncol=1)
+    _paper_save(fig, path)
+
+
+def paper_heavy_demand(rows: Rows, path: str) -> None:
+    fig, ax = plt.subplots(figsize=(COLUMN, 2.3))
+    handles, labels = paper_lines(ax, series(rows, tenant("heavy", "coverage"), lambda n: n * 32),
+                                  POLICY_STYLE, (0, 1))  # fmt: skip
+    reference(ax, 400, "even share", vertical=True, where="start", fontsize=6.5, linewidth=0.9)
+    ax.set_xlabel("Blocks the heavy tenant's prefixes need")
+    ax.set_ylabel("Heavy tenant's coverage")
+    _legend_above(ax, handles, labels, ncol=2)
+    _paper_save(fig, path)
+
+
+def paper_diverse_tenant(rows: Rows, path: str) -> None:
+    rows = [r for r in rows if r["case"] in ("proportional", "fair_share")]
+    fig, axes = plt.subplots(1, 2, figsize=(COLUMN, 2.0), sharey=True)
+    for ax, (name, title) in zip(axes, (("explorer", "Explorer"), ("steady", "Steady"))):
+        handles, labels = paper_lines(ax, series(rows, tenant(name, "reuse_efficiency")), POLICY_STYLE,
+                                      (0, 1.02), percent_x=True, xticks=(0, 0.2, 0.4, 0.6))  # fmt: skip
+        ax.text(0.06, 0.07, title, transform=ax.transAxes, fontweight="bold", color=INK)
+        ax.set_xlabel("Explorer's new prefixes")
+    axes[0].set_ylabel("Reuse efficiency")
+    fig.tight_layout(pad=0.3, w_pad=0.8, rect=(0, 0, 1, 0.92))
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.56, 1.0), ncol=2, frameon=False,
+               labelcolor=INK_2, fontsize=6.5, handlelength=2, columnspacing=1.5, borderaxespad=0)  # fmt: skip
+    _paper_save(fig, path)
+
+
+def paper_real(rows: Rows, path: str) -> None:
+    victim = [r for r in rows if r["tenant"] == "victim"]
+    policies = [p for p in POLICY_NAMES if any(r["case"] == p for r in victim)]
+    sources = (("measured", "", SLOTS[0]), ("simulated", " (simulated)", SLOTS[1]))
+    fig, ax = plt.subplots(figsize=(COLUMN, 2.0))
+    for j, policy in enumerate(policies):
+        for i, (_, suffix, color) in enumerate(sources):
+            values = [r["prefill_mean_ms"] for r in victim if r["case"] == policy + suffix]
+            x = j + (i - 0.5) * 0.36
+            ax.bar(x, sum(values) / len(values), width=0.32, color=color, zorder=3)
+            ax.scatter([x] * len(values), values, s=6, color=INK, edgecolors=SURFACE, linewidths=0.4, zorder=4)
+    ax.set_xticks(range(len(policies)), [SHORT[p] for p in policies])
+    ax.grid(axis="x", visible=False)
+    ax.set_ylabel("Victim's mean prefill (ms)")
+    ax.set_ylim(0, 215)
+    handles = [plt.Rectangle((0, 0), 1, 1, color=color) for _, _, color in sources]
+    handles.append(Line2D([], [], marker="o", color=INK, markeredgecolor=SURFACE, linestyle="", markersize=3))
+    ax.legend(handles, ["measured", "simulated", "one seed"], loc="upper right", ncol=3, frameon=False,
+              labelcolor=INK_2, fontsize=6.5, handlelength=1.1, columnspacing=1.2, borderaxespad=0.1)  # fmt: skip
+    _paper_save(fig, path)
+
+
+def paper_figures(results: str, out: str) -> None:
+    """Write the paper's figures as PDF files into ``out``."""
+    os.makedirs(out, exist_ok=True)
+    jobs = (("cache_pressure.csv", paper_cache_pressure), ("heavy_demand.csv", paper_heavy_demand),
+            ("diverse_tenant.csv", paper_diverse_tenant), (os.path.join("real", "rows.csv"), paper_real))  # fmt: skip
+    with plt.rc_context(PAPER_RC):
+        for source, draw in jobs:
+            target = os.path.join(out, draw.__name__.removeprefix("paper_") + ".pdf")
+            draw(load(os.path.join(results, source)), target)
+            print(f"wrote {target}")
+
+
 # (results file, figure function, figure file)
 FIGURES = (
     ("cache_pressure", fig_cache_pressure, "cache_pressure.png"),
@@ -482,7 +606,12 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Draw figures from sweep results.")
     parser.add_argument("--results", default="results", help="directory holding the sweep CSV files")
     parser.add_argument("--out", default=None, help="directory for figures (default: <results>/figures)")
+    parser.add_argument("--paper", action="store_true",
+                        help="write the report's compact single-column figures (default: report/figures)")  # fmt: skip
     args = parser.parse_args(argv)
+    if args.paper:
+        paper_figures(args.results, args.out or os.path.join("report", "figures"))
+        return 0
     out = args.out or os.path.join(args.results, "figures")
     os.makedirs(out, exist_ok=True)
     for name, draw, filename in FIGURES:

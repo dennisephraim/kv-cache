@@ -1,0 +1,496 @@
+% Tenant-Aware Prefix Caching for Multi-Tenant LLM Serving
+%
+% Build:  pdflatex report && pdflatex report
+% The figures in figures/ are written by:  python -m kvcache.plots --paper
+
+% ---- Fill these in -----------------------------------------------------------
+\newcommand{\reportauthor}{Author Name}
+\newcommand{\reportaffiliation}{University}
+% ------------------------------------------------------------------------------
+
+\documentclass[letterpaper,twocolumn,10pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage{mathptmx}
+\usepackage[scaled=0.9]{helvet}
+\usepackage{courier}
+\usepackage[letterpaper,textwidth=7in,textheight=9in,columnsep=0.33in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{microtype}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{titlesec}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\titleformat{\section}{\large\bfseries}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.8em}{}
+\titlespacing*{\section}{0pt}{10pt plus 2pt minus 2pt}{5pt}
+\titlespacing*{\subsection}{0pt}{8pt plus 2pt minus 2pt}{4pt}
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\floatsep}{8pt plus 2pt minus 2pt}
+\setlength{\abovecaptionskip}{4pt}
+\renewcommand{\arraystretch}{1.1}
+\newcommand{\pol}[1]{\textsf{\small #1}}
+
+\title{\Large\bfseries Tenant-Aware Prefix Caching for Multi-Tenant LLM Serving}
+\author{\reportauthor\\ \textit{\reportaffiliation}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Shared large language model (LLM) services cache the key/value states of prompt
+prefixes so that repeated prefixes are not recomputed. When tenants share that
+cache, two separate questions arise: whether one tenant may \emph{reuse}
+another's entries, and whether one tenant may \emph{evict} another's entries.
+We build a prefix cache with six interchangeable policies, a workload
+generator, a trace-driven simulator, and a small serving engine that stores
+real key/value tensors, and use them to compare the policies. Restricting reuse
+to the same tenant does nothing to limit interference: a well-behaved tenant is
+slowed by up to $4.6\times$ by a noisy neighbour. Protecting capacity removes
+the interference, but policies differ in who receives idle capacity.
+Reservation with borrowing hands it to the noisy tenant, proportional sharing
+divides it, and a Slurm-style decayed fair share gives it to tenants that
+reuse, at the cost of penalising legitimate tenants with varied workloads. A
+measurement on a 135M-parameter model agrees with the simulator's latency
+predictions within about 6\%.
+\end{abstract}
+
+\section{Introduction and Related Work}
+
+An LLM server must compute key/value (KV) states for every token of a prompt
+before it can produce the first output token. Because the states of a token
+depend only on the tokens before it, two prompts that begin with the same
+tokens share the states of that common prefix. Serving engines exploit this by
+keeping the KV states of past prompts and reusing them, which shortens the time
+to first token for workloads with repeated system prompts, documents, or
+conversation history.
+
+In a multi-tenant service this cache raises two problems that are easy to
+conflate. The first concerns \emph{reuse}: if tenant B's request is faster
+because tenant A recently sent the same prefix, B learns something about A's
+prompts. The second concerns \emph{capacity}: KV states are large, the cache is
+small, and a tenant sending many unique prompts can evict another tenant's
+frequently reused prefixes. We call protection against the first \emph{reuse
+isolation} and against the second \emph{capacity isolation}. This project asks
+how a shared service can enforce tenant-aware reuse and limit cache
+interference while keeping the performance benefit of caching.
+
+Existing engines address reuse but not capacity. vLLM identifies each
+fixed-size block of KV memory by a hash of its tokens chained with the hash of
+the preceding block, and evicts blocks from a single pool in
+least-recently-used order~\cite{vllm}. It accepts a per-request
+\texttt{cache\_salt} that is mixed into the hash, which gives reuse isolation
+when a gateway assigns a different salt to each tenant, but capacity remains
+one shared pool. The reuse problem itself is well documented: timing
+differences between cache hits and misses let an attacker recover other users'
+prompts~\cite{earlybird}, and defences that share only non-sensitive content
+have been proposed~\cite{safekv}. We take reuse boundaries as a requirement
+and study what they leave open.
+
+Dividing a cache among tenants is an old problem outside LLM serving.
+Memshare~\cite{memshare} gives each tenant of a key-value cache a reserved
+amount of memory and pools the rest; our borrowing policy follows this model.
+FairRide~\cite{fairride} studies allocation when tenants share cached data and
+shows that isolation, efficiency, and resistance to gaming cannot all be
+achieved together, which is the accounting problem we meet when a prefix is
+safe to share. Slurm's fair-share scheduling~\cite{slurm} lowers a user's
+priority according to usage that decays over time; we apply the same idea to
+cache space.
+
+This report makes three contributions: a prefix cache in which reuse scope,
+capacity policy, and the accounting of shared prefixes are independent choices;
+an evaluation of six policies under controlled interference; and a serving
+engine that runs the same cache with real KV tensors, used to check the
+simulator's latency model.
+
+\section{Design}
+
+\subsection{Cache Model}
+
+A prompt is cut into blocks of 16 tokens. The key of a block is a SHA-256 hash
+of its tokens and of the previous block's key, so a key identifies the entire
+prefix up to that block, as in vLLM. A trailing partial block is not cached,
+and capacity is counted in blocks.
+
+The cache delegates two decisions to a policy. The policy's \emph{scope}
+selects the value from which a tenant's hash chain starts. A value common to
+all tenants allows reuse across them; a value derived from the tenant's
+identity makes identical prompts from different tenants hash to different keys,
+so neither can hit the other's entries. The policy's \emph{choice} is consulted
+whenever a tenant needs one more block: it decides whether the tenant may have
+one and whose block is evicted to make room.
+
+Each tenant has its own recency list. When a request is served, its blocks are
+marked as used from the last to the first, so a block is always evicted before
+the blocks it depends on and no cached block becomes unreachable. The tenant's
+identity must come from a trusted source. In our server it is derived from the
+API key, and nothing in the request body can change it.
+
+\subsection{Capacity Policies}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lp{2.25in}@{}}
+\toprule
+Policy & Capacity rule \\
+\midrule
+\pol{global} & One pool, least recently used evicted first. Reuse is shared by all tenants. \\
+\pol{tenant-scoped} & One pool, as above, but reuse is per tenant. \\
+\pol{fixed quota} & Hard cap per tenant; unused space stays empty. \\
+\pol{borrowing} & Reserved share per tenant; free space is open to all. \\
+\pol{proportional} & Weight per tenant; the tenant furthest above its weighted share is evicted. \\
+\pol{fair share} & Proportional, with weights reduced by recent cache writes. \\
+\bottomrule
+\end{tabular}
+\caption{The six policies. All but \pol{global} restrict reuse to the same tenant.}
+\label{tab:policies}
+\end{table}
+
+Table~\ref{tab:policies} lists the policies. The first four are the
+configurations of our proposal; the last two were added after feedback that
+proportional-share policies, as in Slurm, belong in the comparison.
+
+Under \pol{borrowing}, each tenant has a reservation, and any tenant may grow
+beyond its reservation while free space exists. When the cache is full, a
+tenant that would still be within its reservation after the insertion reclaims
+a block from a tenant that is over its own. A tenant that is itself over its
+reservation competes for the borrowed space: the least recently used block
+among all over-reservation tenants, including the requester, is evicted.
+
+Under \pol{proportional}, each tenant $t$ has a weight $w_t$ and holds $h_t$
+blocks. When the cache is full and tenant $r$ requests a block, the victim is
+the least recently used block of
+\[
+  \arg\max_t \; \frac{h_t + [t = r]}{w_t},
+\]
+the tenant holding the most space per unit of weight, counting the requester as
+if it already held the block it wants. Space therefore settles in proportion to
+the weights among tenants that want it, and space a tenant does not want is
+divided among the others by weight.
+
+Both policies give a fixed guarantee, which we verify on randomised workloads:
+a tenant holding no more than its reservation, or no more than its weighted
+share of the capacity, never loses a block to another tenant. They differ only
+in how space beyond the guarantee is divided, by recency under \pol{borrowing}
+and by weight under \pol{proportional}. With two tenants and reservations that
+cover the whole cache, they make identical decisions.
+
+\pol{Fair share} replaces each weight with
+\[
+  w_t' = w_t \cdot 2^{-U_t / S_t},
+\]
+where $U_t$ is the tenant's fraction of all recent cache writes, tracked with
+exponential decay, and $S_t$ its fraction of the total weight. This is the form
+of Slurm's classic fair-share factor. A tenant that has recently written much
+more than its share holds less space, and its guarantee is relative to weights
+that move with behaviour.
+
+\subsection{Shared Prefixes and Accounting}
+
+Some prefixes are safe to share, for example a system prompt common to all
+tenants. The operator can register such a prefix as public. Its blocks are
+hashed in the shared namespace, and the tenant's identity is mixed into the
+chain at the point where a prompt leaves the public prefix, so everything after
+it is private again.
+
+A shared block still occupies space, and under a policy with per-tenant
+accounting someone must be charged for it. We implement three rules. Under
+\emph{first inserter}, the tenant whose request created the block pays for all
+of it; others reuse it for free and lose it when the payer evicts it. Under
+\emph{split}, every tenant that uses the block holds an equal share of its
+cost, and the block is freed when the last holder lets go. Under \emph{shared
+pool}, the block is charged to a separate account with capacity set aside for
+public prefixes, which reduces every tenant's own allocation.
+
+\section{Implementation and Methodology}
+
+The system is written in Python. A workload generator produces Poisson request
+streams for three kinds of tenant: a \emph{benign} tenant that always reuses
+one of a small set of private prefixes, a \emph{noisy} tenant that sends a new
+prefix on every request, and a \emph{mixed} tenant that does some of each.
+Every prompt ends in a short suffix that is always new. Each tenant draws from
+its own random stream, so its requests are identical whether it runs alone or
+with others. This makes the baseline exact: the \emph{slowdown} we report is a
+tenant's mean prompt-preparation time with other tenants present, divided by
+the same quantity for the same requests, policy, and share of the cache with
+every other tenant silent.
+
+A trace-driven simulator replays a workload against the cache and converts the
+outcome into latency. Preparing a prompt with $m$ computed and $h$ reused
+tokens takes
+\[
+  \text{prefill} = c_0 + c_m\, m + c_h\, h ,
+\]
+with defaults $c_0 = 2$\,ms, $c_m = 0.1$\,ms and $c_h = 0.002$\,ms. Requests
+are served one at a time in arrival order, so the time to first token is the
+prefill time plus any wait behind earlier requests. We also report
+\emph{coverage}, the fraction of prompt tokens served from the cache. Every
+configuration is run with five seeds; figures show means and 95\% confidence
+intervals.
+
+The serving engine is a small loop built on Hugging Face Transformers. For each
+prompt it asks the cache which leading blocks are stored, joins their tensors
+into the model's past state, runs the model on the remaining tokens, and offers
+the newly computed blocks to the cache. The simulator and the engine use the
+same cache code. An HTTP front end maps API keys to tenants.
+
+The implementation has 238 tests. Those that support the claims of this report
+check that tenant-scoped policies never return a block created by another
+tenant on thousands of randomised requests, that capacity is never exceeded
+and charges always sum to the space in use, that the two guarantees of
+Section~2.2 hold, that the engine's output with cached blocks equals its output
+computed from scratch, and that the server ignores a tenant named in the
+request body.
+
+\section{Results}
+
+\subsection{Reuse Isolation Does Not Limit Interference}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/cache_pressure.pdf}
+\caption{Coverage of a benign victim sharing the cache with a noisy tenant, as
+the cache grows. Policies joined by $=$ gave identical results.}
+\label{fig:pressure}
+\end{figure}
+
+The main experiment pairs a benign victim that reuses 12 prefixes of 512 tokens
+(384 blocks) with a noisy tenant sending new prefixes at five times the
+victim's rate. The victim can reach a coverage of at most 0.89, because its
+64-token suffix is always new.
+
+Figure~\ref{fig:pressure} shows that \pol{tenant-scoped} and \pol{global} are
+identical. Preventing tenants from reusing each other's entries does not stop
+them from evicting each other's entries. With 1024 blocks the victim's coverage
+is 0.31 under both, against 0.85 with quotas, and its prefill is $4.5\times$
+slower than when it runs alone. A larger cache helps a shared pool only slowly:
+at 3072 blocks, eight times what the victim needs, coverage is still 0.64,
+while with quotas it reaches the maximum at 1536 blocks.
+
+The damage in a shared pool grows with the neighbour's request rate, from a
+slowdown of 1.1 at 0.5 requests per second to 4.6 at 12, and with prefix
+length, from 1.8 at 128 tokens to 8.4 at 2048 tokens at constant cache
+pressure, because each lost entry costs more to recompute. Under every policy
+with capacity protection the victim's coverage stays at 0.85 or above whatever
+the neighbour does.
+
+Capacity protection does not fix everything. It reduces the victim's median
+prefill from 60\,ms to 9\,ms, but its 95th-percentile time to first token only
+falls from 255\,ms to about 183\,ms, because the victim still queues behind the
+noisy tenant's prompts, all of which are computed in full. Cache isolation does
+not isolate compute.
+
+\subsection{Who Receives Idle Capacity}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/heavy_demand.pdf}
+\caption{Coverage of a tenant whose prefixes need more than its even share of
+400 blocks, next to a nearly idle tenant and a noisy one. Policies joined by
+$\approx$ are indistinguishable at this scale.}
+\label{fig:heavy}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Policy & Heavy tenant's & Blocks held & Cache \\
+       & coverage & by noisy & in use \\
+\midrule
+\pol{global}, \pol{tenant-scoped} & 0.35 & 894 & 100\% \\
+\pol{fixed quota}   & 0.47 & 400 & 75\% \\
+\pol{borrowing}     & 0.47 & 697 & 100\% \\
+\pol{proportional}  & 0.63 & 550 & 100\% \\
+\pol{fair share}    & 0.88 & 147 & 100\% \\
+\bottomrule
+\end{tabular}
+\caption{Three tenants on 1200 blocks, when the heavy tenant's prefixes need
+640 blocks.}
+\label{tab:three}
+\end{table}
+
+Two tenants cannot separate the protective policies, because whatever one
+tenant does not use can only go to the other. We therefore place three tenants
+on 1200 blocks, an even share of 400 each: a heavy tenant that reuses more
+prefixes than fit in its share, a light tenant that holds about 100 blocks, and
+a noisy tenant.
+
+Figure~\ref{fig:heavy} and Table~\ref{tab:three} show the outcome.
+\pol{Fixed quota} protects the heavy tenant's share but leaves a quarter of the
+cache empty. \pol{Borrowing} fills the cache again and gives the heavy tenant
+nothing: its coverage is the same as under fixed quotas. The light tenant's
+idle space is contested by recency, and the noisy tenant's blocks are always
+the most recent. The fraction of the cache in use is therefore a misleading
+measure of utilization, since under \pol{borrowing} the cache is full of blocks
+that will never be read again. \pol{Proportional} divides the idle space by
+weight, so the heavy tenant receives half of it. \pol{Fair share} shrinks the
+noisy tenant's weight because of its heavy writing, and the heavy tenant
+receives nearly all it needs.
+
+\subsection{The Cost of Fair Share}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/diverse_tenant.pdf}
+\caption{Fraction of reusable tokens that hit, for two legitimate tenants, as
+the explorer sends more new prefixes. \pol{Fixed quota} and \pol{borrowing}
+coincide with \pol{proportional} here.}
+\label{fig:diverse}
+\end{figure}
+
+Since \pol{fair share} performed best, we built a scenario to look for its
+cost. Two legitimate tenants share 1024 blocks at the same request rate. A
+\emph{steady} tenant only reuses, and needs slightly more than half the cache.
+An \emph{explorer} reuses six prefixes but also sends a varying share of
+requests with a new prefix, as an application that attaches documents to
+questions would.
+
+Figure~\ref{fig:diverse} shows that \pol{fair share} moves cache from whichever
+tenant writes more to whichever writes less. When 60\% of the explorer's
+requests are new, the fraction of its reusable tokens that hit falls from 0.68
+under \pol{proportional} to 0.48, while the steady tenant rises from 0.74 to
+0.93. When the explorer sends nothing new the effect reverses: the steady
+tenant, which misses occasionally because it is slightly over its share, is now
+the heavier writer and falls from 0.74 to 0.43. The policy cannot tell a noisy
+tenant from a legitimate one with a varied workload. Its half-life had no
+visible effect between 5 and 960 seconds.
+
+\subsection{Reuse Isolation and Shared Prefixes}
+
+The experiments above contain no content common to several tenants, so
+\pol{global} has no advantage in them. To measure what reuse isolation gives
+up, four benign tenants draw some prefixes from a pool common to all, without
+that pool being registered as public. When half of the requests use a common
+prefix, coverage is 0.85 under \pol{global} and 0.53 under every tenant-scoped
+policy, and the request rate the server could sustain falls from 85 to 34 per
+second. Each tenant stores its own copy, and the copies do not fit.
+
+Registering a prefix as public recovers much of this, and the accounting rule
+decides who pays. Four tenants have fixed quotas of 128 blocks; three start
+every prompt with the same 1536-token system prompt and one does not use it.
+Table~\ref{tab:charging} shows that under \emph{first inserter} the tenant that
+happened to cache the prompt first is no better off than if nothing were
+shared, and which tenant that is depends on arrival order. A \emph{shared pool}
+serves the prompt's users best but taxes the tenant that never uses it.
+\emph{Split} charges only the users and is close to the best outcome for both
+groups.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Accounting rule & Worst-off user & Non-user \\
+\midrule
+Not shared      & 30.3\,ms & 14.5\,ms \\
+First inserter  & 30.0\,ms & 14.5\,ms \\
+Split           & 19.3\,ms & 14.5\,ms \\
+Shared pool     & 18.0\,ms & 17.2\,ms \\
+\bottomrule
+\end{tabular}
+\caption{Mean prefill of the worst-off tenant that uses a shared 1536-token
+system prompt, and of the tenant that does not use it.}
+\label{tab:charging}
+\end{table}
+
+\subsection{Measurement on a Real Model}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/real.pdf}
+\caption{Victim's mean prefill measured on the model and predicted by the
+simulator with a calibrated cost model (three seeds).}
+\label{fig:real}
+\end{figure}
+
+We ran the noisy-neighbour experiment on the engine with a model that has the
+architecture of SmolLM2-135M (134.5 million parameters) and random weights,
+because real weights could not be downloaded in our environment. Latency and
+memory depend on the architecture and not on the weight values, so the timings
+are valid for that architecture. The run used four CPU threads and a cache of
+256 blocks, which is 189\,MB of tensors, or 46\,KB per token.
+
+Before the experiment, a calibration pass timed prompts of 64 to 512 tokens
+with none, half, or all of the prompt cached. Fitting the simulator's cost
+model to those timings gave $c_m = 0.64$\,ms, $c_h = 0.005$\,ms and
+$c_0 = 39$\,ms ($R^2 = 0.99$). That model, which never saw the experiment's
+requests, predicted their individual latencies with a median error of 11\%.
+
+Figure~\ref{fig:real} compares the two. The victim's measured mean prefill is
+151 to 158\,ms in a shared pool, 108 to 109\,ms with a fixed guarantee and
+92\,ms under \pol{fair share}; the simulator predicts 160, 106 and 86\,ms. The
+prediction is within about 6\% for every policy and the ordering is the same.
+Coverage is identical in both by construction, since the same cache code makes
+the eviction decisions, so this experiment validates the latency model, the
+correctness of reusing stored tensors, and the memory accounting, not the
+eviction behaviour. Timing noise is about 5\%, the difference between
+\pol{global} and \pol{tenant-scoped}, which do exactly the same thing here.
+
+\section{Conclusion}
+
+Reuse isolation is necessary to close the reuse side channel, but it is not
+sufficient: it leaves a tenant's performance entirely dependent on its
+neighbours, and it has a cost of its own when tenants send identical content.
+Capacity protection removes cache interference in every experiment. Among the
+protective policies, \pol{fixed quota} wastes idle space, \pol{borrowing}
+surrenders it to noisy tenants, \pol{proportional} divides it predictably, and
+\pol{fair share} directs it to tenants that reuse but gives up a fixed
+guarantee. We consider \pol{proportional} the most defensible default. For
+prefixes that are safe to share, splitting the charge among their users avoids
+both an unlucky payer and a tax on tenants that do not use them.
+
+Our conclusions are limited in several ways. Most results come from a
+simulator that serves one request at a time with a linear cost model, whereas
+real engines batch requests. The real-model run uses one small architecture
+with random weights on a CPU. The workloads are synthetic and extreme: the
+noisy tenant never repeats anything, so differences between policies would be
+smaller in practice. Tenants do not adapt to the policy, for example by writing
+less to raise their fair-share weight, and all experiments use equal weights.
+
+We do not claim complete privacy or security. One channel remains under every
+policy that shares capacity: a tenant can observe whether its own entries were
+evicted, which reveals how active its neighbours are, though not what they
+sent. Only \pol{fixed quota} is free of it, so the sharing that improves
+utilization is the same sharing that creates the channel. Measuring this
+channel, combining a fixed guarantee with a fair-share rule for borrowed space
+only, and evaluating with real traces and batched serving on a GPU are the
+natural next steps.
+
+\begin{thebibliography}{9}\small
+
+\bibitem{memshare}
+Asaf Cidon, Daniel Rushton, Stephen M. Rumble, and Ryan Stutsman.
+\newblock Memshare: a Dynamic Multi-tenant Key-value Cache.
+\newblock In \emph{USENIX Annual Technical Conference}, 2017.
+
+\bibitem{safekv}
+Chu et al.
+\newblock Selective KV-Cache Sharing to Mitigate Timing Side-Channels in LLM Inference.
+\newblock 2025. arXiv: 2508.08438.
+
+\bibitem{fairride}
+Qifan Pu, Haoyuan Li, Matei Zaharia, Ali Ghodsi, and Ion Stoica.
+\newblock FairRide: Near-Optimal, Fair Cache Sharing.
+\newblock In \emph{USENIX Symposium on Networked Systems Design and Implementation}, 2016.
+
+\bibitem{slurm}
+SchedMD.
+\newblock Slurm Workload Manager: Multifactor Priority Plugin.
+\newblock \url{https://slurm.schedmd.com/priority_multifactor.html}.
+
+\bibitem{earlybird}
+Song et al.
+\newblock The Early Bird Catches the Leak: Unveiling Timing Side Channels in LLM Serving Systems.
+\newblock 2024. arXiv: 2409.20002.
+
+\bibitem{vllm}
+vLLM Project.
+\newblock Automatic Prefix Caching (design documentation).
+\newblock \url{https://docs.vllm.ai/en/latest/design/prefix_caching/}.
+
+\end{thebibliography}
+
+\end{document}
