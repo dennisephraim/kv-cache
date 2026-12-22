@@ -27,6 +27,8 @@
 \titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.8em}{}
 \titlespacing*{\section}{0pt}{10pt plus 2pt minus 2pt}{5pt}
 \titlespacing*{\subsection}{0pt}{8pt plus 2pt minus 2pt}{4pt}
+\titleformat{\paragraph}[runin]{\normalsize\bfseries}{}{0pt}{}
+\titlespacing*{\paragraph}{0pt}{5pt plus 1pt minus 1pt}{0.5em}
 % Tables and figures sit at the bottom of a column, so that text always runs
 % straight from the end of one column to the top of the next.
 \setcounter{bottomnumber}{2}
@@ -439,6 +441,57 @@ correctness of reusing stored tensors, and the memory accounting, not the
 eviction behaviour. Timing noise is about 5\%, the difference between
 \pol{global} and \pol{tenant-scoped}, which do exactly the same thing here.
 
+\section{Limitations and Improvements}
+
+All of our experiments use a single server with a single cache. The simulator
+serves one request at a time with a linear cost model, whereas real engines
+batch requests, and its throughput figure is derived from prefill times and
+not measured under concurrent clients. The real-model run uses one small
+architecture with random weights on a CPU, replayed inside one process. The
+workloads are synthetic and extreme: the noisy tenant never repeats anything,
+so differences between policies would be smaller in practice. Tenants do not
+adapt to the policy, for example by writing less to raise their fair-share
+weight, and all experiments use equal weights. With more time we would extend
+the work as follows, starting with the distributed setting.
+
+\paragraph{Routing across replicas.}
+A production service runs many replicas, each with its own cache, so the router
+decides which cache a request meets. Round-robin routing sends a tenant's
+repeated prefix to every replica: it must be cached once per replica, and a
+noisy tenant pollutes all of them. Routing by tenant, or by a hash of the
+prompt's leading blocks, keeps repeats on one replica and confines a noisy
+tenant, but concentrates load. We would extend the simulator to several
+replicas and evaluate each isolation policy under round-robin, tenant-affinity,
+and prefix-affinity routing, with consistent hashing under a load bound as a
+middle ground, measuring hit rate against load imbalance.
+
+\paragraph{Fleet-wide accounting.}
+With several replicas, a quota can be enforced per replica or as one budget
+across the fleet. A per-replica quota needs no coordination but wastes a
+tenant's share on replicas it rarely reaches. A fleet-wide budget requires
+replicas to exchange usage counts, which makes the allocation state itself
+distributed: counts are stale between exchanges, so a tenant can briefly exceed
+its share. The decayed write history of \pol{fair share} has the same problem.
+We would measure how enforcement accuracy degrades with the exchange interval,
+and compare a central accounting service with gossip between replicas.
+
+\paragraph{Failures and elasticity.}
+The cache is soft state, so losing a replica costs only recomputation, but its
+tenants then miss on every prefix at once. Consistent hashing limits how many
+prefixes are remapped when replicas join or leave. A restart also produces a
+burst of cache writes that \pol{fair share} would misread as noisy behaviour,
+so that policy would need to tell refilling from churn. Hot public prefixes
+could be placed on every replica in advance, with their cost split among the
+tenants that use them across the fleet.
+
+\paragraph{Beyond the simulator.}
+Independently of scale, we would drive the engine through its HTTP front end
+with concurrent clients to measure throughput directly, repeat the measurement
+with real weights and batched serving on a GPU, replace the synthetic tenants
+with real request traces, let tenants adapt to the policy, and evaluate unequal
+weights. We would also test a hybrid policy that keeps a fixed guarantee and
+applies fair share only to borrowed space.
+
 \section{Conclusion}
 
 Reuse isolation is necessary to close the reuse side channel, but it is not
@@ -452,22 +505,12 @@ guarantee. We consider \pol{proportional} the most defensible default. For
 prefixes that are safe to share, splitting the charge among their users avoids
 both an unlucky payer and a tax on tenants that do not use them.
 
-Our conclusions are limited in several ways. Most results come from a
-simulator that serves one request at a time with a linear cost model, whereas
-real engines batch requests. The real-model run uses one small architecture
-with random weights on a CPU. The workloads are synthetic and extreme: the
-noisy tenant never repeats anything, so differences between policies would be
-smaller in practice. Tenants do not adapt to the policy, for example by writing
-less to raise their fair-share weight, and all experiments use equal weights.
-
 We do not claim complete privacy or security. One channel remains under every
 policy that shares capacity: a tenant can observe whether its own entries were
 evicted, which reveals how active its neighbours are, though not what they
 sent. Only \pol{fixed quota} is free of it, so the sharing that improves
-utilization is the same sharing that creates the channel. Measuring this
-channel, combining a fixed guarantee with a fair-share rule for borrowed space
-only, and evaluating with real traces and batched serving on a GPU are the
-natural next steps.
+utilization is the same sharing that creates the channel. Measuring that
+channel is a further step we did not take.
 
 \begin{thebibliography}{9}\small
 
