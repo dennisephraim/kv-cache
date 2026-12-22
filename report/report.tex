@@ -143,10 +143,15 @@ API key, and nothing in the request body can change it.
 Policy & Capacity rule \\
 \midrule
 \pol{global} & One pool, least recently used evicted first. Reuse is shared by all tenants. \\
+\addlinespace[3pt]
 \pol{tenant-scoped} & One pool, as above, but reuse is per tenant. \\
+\addlinespace[3pt]
 \pol{fixed quota} & Hard cap per tenant; unused space stays empty. \\
+\addlinespace[3pt]
 \pol{borrowing} & Reserved share per tenant; free space is open to all. \\
+\addlinespace[3pt]
 \pol{proportional} & Weight per tenant; the tenant furthest above its weighted share is evicted. \\
+\addlinespace[3pt]
 \pol{fair share} & Proportional, with weights reduced by recent cache writes. \\
 \bottomrule
 \end{tabular}
