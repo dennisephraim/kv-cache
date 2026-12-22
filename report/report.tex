@@ -27,6 +27,11 @@
 \titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.8em}{}
 \titlespacing*{\section}{0pt}{10pt plus 2pt minus 2pt}{5pt}
 \titlespacing*{\subsection}{0pt}{8pt plus 2pt minus 2pt}{4pt}
+% Tables and figures sit at the bottom of a column, so that text always runs
+% straight from the end of one column to the top of the next.
+\setcounter{bottomnumber}{2}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.15}
 \setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
 \setlength{\floatsep}{8pt plus 2pt minus 2pt}
 \setlength{\abovecaptionskip}{4pt}
@@ -131,7 +136,7 @@ API key, and nothing in the request body can change it.
 
 \subsection{Capacity Policies}
 
-\begin{table}[t]
+\begin{table}[b]
 \centering\small
 \begin{tabular}{@{}lp{2.25in}@{}}
 \toprule
@@ -249,7 +254,7 @@ request body.
 
 \subsection{Reuse Isolation Does Not Limit Interference}
 
-\begin{figure}[t]
+\begin{figure}[b]
 \centering
 \includegraphics[width=\columnwidth]{figures/cache_pressure.pdf}
 \caption{Coverage of a benign victim sharing the cache with a noisy tenant, as
@@ -285,7 +290,7 @@ not isolate compute.
 
 \subsection{Who Receives Idle Capacity}
 
-\begin{figure}[t]
+\begin{figure}[b]
 \centering
 \includegraphics[width=\columnwidth]{figures/heavy_demand.pdf}
 \caption{Coverage of a tenant whose prefixes need more than its even share of
@@ -294,7 +299,7 @@ $\approx$ are indistinguishable at this scale.}
 \label{fig:heavy}
 \end{figure}
 
-\begin{table}[t]
+\begin{table}[b]
 \centering\small
 \begin{tabular}{@{}lccc@{}}
 \toprule
@@ -333,7 +338,7 @@ receives nearly all it needs.
 
 \subsection{The Cost of Fair Share}
 
-\begin{figure}[t]
+\begin{figure}[b]
 \centering
 \includegraphics[width=\columnwidth]{figures/diverse_tenant.pdf}
 \caption{Fraction of reusable tokens that hit, for two legitimate tenants, as
@@ -379,7 +384,7 @@ serves the prompt's users best but taxes the tenant that never uses it.
 \emph{Split} charges only the users and is close to the best outcome for both
 groups.
 
-\begin{table}[t]
+\begin{table}[b]
 \centering\small
 \begin{tabular}{@{}lcc@{}}
 \toprule
@@ -398,7 +403,7 @@ system prompt, and of the tenant that does not use it.}
 
 \subsection{Measurement on a Real Model}
 
-\begin{figure}[t]
+\begin{figure}[b]
 \centering
 \includegraphics[width=\columnwidth]{figures/real.pdf}
 \caption{Victim's mean prefill measured on the model and predicted by the
